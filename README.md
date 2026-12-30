@@ -1,5 +1,5 @@
 # Cfmoto-MTX-1000-OBD
-Findings on CFmoto OBD Interfacem trying to reset service intervals
+Findings on CFmoto OBD Interface trying to reset service intervals
 
 Reverse-engineered UDS diagnostic info for CFMOTO motorcycles, extracted from a
 dealer-tool database (`ActiaDiag.db`) and confirmed on a **CFMOTO 1000MT-X
@@ -17,11 +17,12 @@ your own risk, on your own bike.
 | Service: read distance remaining, count | **Confirmed working** |
 | Service: write distance remaining (`F206`, plain `2E` write) | **Confirmed working** |
 | Service: write count, interval | Untested |
-| Service: reset routine (`F200`) | Exact procedure known, **blocked on security access** |
+| Service: reset routine (`F200`) | Procedure known, security access **solved** — untested on a real bike |
 | Quickshifter: read sensor voltage, gear | **Confirmed working** |
-| Quickshifter: calibration / self-learning | Full dealer-tool procedure known, **blocked on security access** |
-| Gear self-learning | Full dealer-tool procedure known, **blocked on security access** |
-| Security access (`SID 27`, seed/key) | **Unknown** — the algorithm is not present in the dealer-tool data files; it's called internally by the tool itself |
+| Quickshifter: calibration / self-learning | Full dealer-tool procedure known, **blocked** — engine ECU security access not yet solved |
+| Gear self-learning | Full dealer-tool procedure known, **blocked** — same as above |
+| Security access (`SID 27`) for dash-gated functions (service reset, TPMS routine) | **Solved** — algorithm recovered from the dealer tool's own `DASH.dll`/`TPMS.dll` and verified by emulating the real code against 200 random seeds |
+| Security access for the engine ECU (quickshifter, gear learning) | Still unknown — a different, more complex algorithm in `MSE8.0_ECU.dll`, not yet reversed |
 
 A second source — the dealer tool's own routine definitions, bundled as XML
 files rather than extracted from readings — confirmed the exact procedures
@@ -71,6 +72,53 @@ ATFCSM1
 The `ATFCS*` flow-control lines were the fix for a long reply (TPMS IDs, 11
 data bytes) coming back as `NO DATA` without them.
 
+## Security access (SID 27)
+
+Dealer tools compute the key from the ECU's seed using a per-module DLL
+(found as `DASH.dll`, `TPMS.dll`, etc., in the tool's own data). The
+**dash's algorithm** (which gates `F200` and the TPMS sensor-learn routine,
+both addressed through `714`) has been recovered and verified by running
+the real DLL code in an emulator against 200 random seeds — not just read
+off a disassembly.
+
+Level 1 (seed request `27 01` / key submit `27 02`):
+
+```
+key[0] =  (seed[3] XOR C[3]) & 0xF0
+key[1] = (((seed[3] XOR C[3]) & 0xEF) * 4 mod 256) | ((seed[1] XOR C[1]) & 0x03)
+key[2] = ((rot2(seed[1] XOR C[1]) XOR (seed[0] XOR C[0])) & 0x3F) XOR (seed[0] XOR C[0])
+key[3] = ((seed[0] XOR C[0]) << 4 mod 256) | ((seed[2] XOR C[2]) & 0x0F)
+```
+
+`rot2(x)` is an 8-bit arithmetic right shift by 2 (if bit 7 of `x` is set,
+the top 2 result bits are set to 1 rather than 0).
+
+| Module | Constant `C` (hex) |
+|---|---|
+| Dash (`714`) | `34 66 2E 8D` |
+| TPMS | `59 3E 88 24` |
+
+```python
+def compute_key(seed, const):
+    b = bytes(x ^ y for x, y in zip(seed, const))
+    b0, b1, b2, b3 = b
+    k0 = b3 & 0xF0
+    k1 = (((b3 & 0xEF) * 4) & 0xFF) | (b1 & 0x3)
+    shifted = ((b1 >> 2) | 0xC0) & 0xFF if b1 & 0x80 else (b1 >> 2) & 0xFF
+    k2 = ((shifted ^ b0) & 0x3F) ^ b0
+    k3 = ((b0 << 4) & 0xFF) | (b2 & 0xF)
+    return bytes([k0, k1, k2, k3])
+```
+
+This is implemented in `cfmoto.py` and runs automatically before the
+`--reset` write. **Not yet tested on a real bike.** If a dealer tool's
+genuine seed/key exchange can be captured on a real unit, that would confirm
+or refute this against ground truth.
+
+The engine ECU (`MSE8.0_ECU.dll`, which the quickshifter and gear-learning
+routines are gated by) uses a visibly different and more involved routine —
+not a simple XOR/shuffle — and hasn't been reversed yet. Help welcome.
+
 ## TPMS
 
 | DID | Name | Format |
@@ -92,14 +140,15 @@ Direct write (format only, from the service DID definitions — **not yet tested
 2E 08 02 <front 4 bytes> <rear 4 bytes>
 ```
 
-### Dealer-tool sensor-learn routine (exact procedure, untested — needs security access)
+### Dealer-tool sensor-learn routine (exact procedure, untested)
 
 This is the real "pressure matching" function, separate from writing an ID
-directly. Run once per wheel:
+directly. Run once per wheel (security access uses the TPMS constant above):
 
 ```
 10 03                       enter extended session
-27 01 ...                   security access (seed/key — see "Open questions")
+27 01 → 67 01 <seed>        request seed
+27 02 <key>                 key, computed with the TPMS constant (59 3E 88 24)
 31 01 53 90 00              start front-wheel matching   (53 91 00 for rear)
 → 71 01 53 90               accepted
 
@@ -137,14 +186,16 @@ procedure to be a single flag byte, not a mileage value:
 
 ```
 10 03                  enter extended session
-27 01 ...              security access (seed/key — blocked, see below)
+27 01 → 67 01 <seed>    request seed
+27 02 <key>             submit computed key (see "Security access" above)
+→ 67 02                 access granted
 2E F2 00 01             write DID F200, data = 01
 → 6E F2 00              reset confirmed
 ```
 
-Our bike refused this with `7F 2E 33` (security access needed), which the
-dealer-tool source confirms is required — not a missing feature, just a
-locked one.
+Our bike refused the write with `7F 2E 33` (security access needed) before
+the key algorithm was known. `cfmoto.py`'s `--reset` now performs the
+unlock automatically — **this full chain is untested on a real bike.**
 
 ## Quickshifter (engine ECU, 7E0/7E8)
 
@@ -173,7 +224,8 @@ starting):
 
 ```
 10 03                enter extended session
-27 01 ...            security access (seed/key — blocked, see below)
+27 01 ...            security access — the engine ECU's algorithm (MSE8.0_ECU.dll)
+                     is different from the dash's and NOT yet solved
 31 01 FF 04          start quickshifter self-learning
                      (motorcycle on rear-wheel stand, engine idling, neutral)
 ```
@@ -198,7 +250,7 @@ Same preconditions pattern (battery, side stand `0237`, clutch `0238`),
 then:
 
 ```
-27 01 ...            security access
+27 01 ...            security access (engine ECU — not yet solved)
 31 01 FF 02          send gear self-learning flag
 22 02 30             read learning result (01 = success)
 22 02 31             learning deviation angle, factor 0.05, unit degrees
@@ -227,22 +279,23 @@ then:
 
 ## Open questions / help wanted
 
-1. **Security access algorithm (`SID 27`)** — this is now the single
-   blocker for everything above. It is **not** stored as data anywhere in
-   the dealer tool's files; the tool computes the key from the seed
-   internally (confirmed by checking the full set of routine definitions
-   for every CFMOTO ECU in the source data, not just this bike's). Likely
-   next steps: a CAN bus capture of the dealer tool actually performing a
-   security-gated operation (would show the seed and the corresponding
-   key, which may be reversible), or disassembly of the dealer tool
-   software itself.
-2. **MMI module (`712`/`792`) silent** on this bike — unclear if it's present
+1. **Security access for the engine ECU** (`MSE8.0_ECU.dll`) — this is the
+   remaining blocker for quickshifter calibration and gear self-learning.
+   The dash's algorithm (above) was recovered by reversing the dealer
+   tool's own key-generation DLLs; the engine ECU uses a different,
+   visibly more complex routine in the same family of files that hasn't
+   been worked out yet. A CAN capture of a dealer tool actually unlocking
+   the engine ECU, or further reversing of that DLL, would help.
+2. **Confirm the dash algorithm on real hardware.** It's verified against
+   the dealer tool's own code by emulation, but not yet tried against a
+   real ECU over CAN.
+3. **MMI module (`712`/`792`) silent** on this bike — unclear if it's present
    on CF9002, uses a different address, or needs a wakeup frame first.
-3. **Model-code mapping** — the source data ties definitions to internal
+4. **Model-code mapping** — the source data ties definitions to internal
    codes like `CF9002`/`FA80`, not retail model names, and no mapping table
    for these specific codes was found in the source data. Confirmations
    from other CFMOTO models/years welcome.
-4. **`F204` read refusal (`31`)** — unclear if this DID genuinely doesn't
+5. **`F204` read refusal (`31`)** — unclear if this DID genuinely doesn't
    exist on this platform or needs a different session/precondition.
 
 ## Sources
@@ -253,6 +306,11 @@ then:
   tool runs for service resets, sensor matching, calibration, and ECU
   resets, across many CFMOTO ECUs and model codes. These gave the exact
   sequences above; nothing here was guessed.
+- Dealer-tool security-access DLLs (per-module `GenerateKeyEx` functions,
+  e.g. `DASH.dll`, `TPMS.dll`, `MSE8.0_ECU.dll`) — small 32-bit Windows
+  DLLs the dealer tool calls to compute the seed/key response. The dash
+  algorithm was recovered by disassembly and confirmed by emulating the
+  real code against 200 random seeds.
 - Our own CAN logs from a CFMOTO 1000MT-X (CF900-2H / CF9002), taken with
   an OBDLink LX adapter.
 
