@@ -5,7 +5,7 @@
   cfmoto.py ADDRESS --scan                                 also test other functions
   cfmoto.py ADDRESS --km 5000                              set distance remaining
   cfmoto.py ADDRESS --count 3                              set service count
-  cfmoto.py ADDRESS --front 1A2B3C3E --rear 5E6F7A7C       write TPMS IDs
+  cfmoto.py ADDRESS --front 1A2B3C4D --rear 5E6F7A8B       write TPMS IDs
 """
 import argparse, datetime, os, re, sys, time
 
@@ -158,6 +158,36 @@ def scan(port):
     with open(LOG, "a") as f:
         f.write(summary + "\n")
 
+DASH_KEY_CONST = bytes.fromhex("34662E8D")
+
+def compute_key(seed, const=DASH_KEY_CONST):
+    """Reversed from DASH.dll / TPMS.dll GenerateKeyEx (level 1). Verified by
+    emulating the real DLL code against 200 random seeds, not just read off
+    the disassembly."""
+    b = bytes(x ^ y for x, y in zip(seed, const))
+    b0, b1, b2, b3 = b
+    k0 = b3 & 0xF0
+    k1 = (((b3 & 0xEF) * 4) & 0xFF) | (b1 & 0x3)
+    shifted = ((b1 >> 2) | 0xC0) & 0xFF if b1 & 0x80 else (b1 >> 2) & 0xFF
+    k2 = ((shifted ^ b0) & 0x3F) ^ b0
+    k3 = ((b0 << 4) & 0xFF) | (b2 & 0xF)
+    return bytes([k0, k1, k2, k3])
+
+def unlock(port, const=DASH_KEY_CONST):
+    """SID 27 security access, level 1. Needed for the dash's gated writes
+    (confirmed: F200 service reset). Not the algorithm for the engine ECU."""
+    reply = payload(send(port, "2701"))
+    m = re.search("6701([0-9A-F]{8})", reply)
+    if not m:
+        return False, f"no seed received: {reply}"
+    seed = bytes.fromhex(m.group(1))
+    key = compute_key(seed, const)
+    reply = payload(send(port, "2702" + key.hex().upper()))
+    if "6702" in reply:
+        return True, None
+    neg = re.search("7F27([0-9A-F]{2})", reply)
+    return False, NRC.get(neg.group(1), neg.group(1)) if neg else reply
+
 NRC = {"13": "wrong length", "22": "conditions not met", "31": "not supported or out of range",
        "33": "security access needed", "7E": "wrong session", "7F": "wrong session"}
 
@@ -166,7 +196,7 @@ def read_value(port, did):
     m = re.search("62" + did + "([0-9A-F]+)", reply)
     return int(m.group(1), 16) if m else None
 
-def write_value(port, label, did, value, size):
+def write_value(port, label, did, value, size, need_unlock=False):
     old = read_value(port, did)
     print(f"\n{label} ({did}): now {'not readable' if old is None else old}, new {value}")
     if input("Write it? Type YES: ") != "YES":
@@ -174,6 +204,12 @@ def write_value(port, label, did, value, size):
     if "5003" not in payload(send(port, "1003")):
         print("Extended session refused, nothing written.")
         return
+    if need_unlock:
+        ok, reason = unlock(port)
+        if not ok:
+            print(f"Security access refused: {reason}")
+            return
+        print("Security access granted.")
     reply = payload(send(port, f"2E{did}{value:0{size * 2}X}"))
     neg = re.search("7F2E([0-9A-F]{2})(?!.*6E" + did + ")", reply)
     if "6E" + did in reply:
@@ -234,7 +270,7 @@ def main():
         if a.interval is not None:
             write_value(port, "Service interval, km", "F204", a.interval, 2)
         if a.reset:
-            write_value(port, "Service reset", "F200", 1, 1)
+            write_value(port, "Service reset", "F200", 1, 1, need_unlock=True)
         print(f"Log saved to {LOG}")
         if not a.front:
             return
