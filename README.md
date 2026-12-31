@@ -1,8 +1,7 @@
 # Cfmoto-MTX-1000-OBD
 Findings on CFmoto OBD Interface trying to reset service intervals
 
-Reverse-engineered UDS diagnostic info for CFMOTO motorcycles, extracted from a
-dealer-tool database (`ActiaDiag.db`) and confirmed on a **CFMOTO 1000MT-X
+Reverse-engineered UDS diagnostic info for CFMOTO motorcycles, and confirmed on a **CFMOTO 1000MT-X
 (CF900-2H)** using an OBDLink LX adapter. Nothing here is from CFMOTO; use at
 your own risk, on your own bike.
 
@@ -15,13 +14,14 @@ your own risk, on your own bike.
 | TPMS: write sensor IDs directly (`2E`) | Untested — format known, not yet tried |
 | TPMS: sensor-learn routine (`31`) | Exact procedure known (from dealer-tool source), untested — needs security access |
 | Service: read distance remaining, count | **Confirmed working** |
-| Service: write distance remaining (`F206`, plain `2E` write) | **Confirmed working** |
-| Service: write count, interval | Untested |
-| Service: reset routine (`F200`) | Procedure known, security access **solved** — untested on a real bike |
+| Service: write distance remaining (`F206`) | **Confirmed working, with security access** (see note below) |
+| Service: write count, interval | Untested directly, but same security-gated write path, now applied automatically |
+| Service: reset routine (`F200`) | **Confirmed working on a real bike** — seed/key exchange and the write both succeeded (`67 02`, then `6E F2 00`) |
 | Quickshifter: read sensor voltage, gear | **Confirmed working** |
 | Quickshifter: calibration / self-learning | Full dealer-tool procedure known, **blocked** — engine ECU security access not yet solved |
 | Gear self-learning | Full dealer-tool procedure known, **blocked** — same as above |
-| Security access (`SID 27`) for dash-gated functions (service reset, TPMS routine) | **Solved** — algorithm recovered from the dealer tool's own `DASH.dll`/`TPMS.dll` and verified by emulating the real code against 200 random seeds |
+| Security access (`SID 27`) for dash-gated functions (service reset, TPMS routine) | **Solved and confirmed on a real bike** — algorithm recovered from the dealer tool's own `DASH.dll`/`TPMS.dll`, verified first by emulating the real code against 200 random seeds, then by a genuine seed/key exchange on the bike itself |
+| Identifying which ECUs are present (dash, ABS, BCM, engine, T-Box, IMU) | **Confirmed on a real bike** — all six addresses answer (some with data, some with a negative response, both of which mean a module is there) |
 | Security access for the engine ECU (quickshifter, gear learning) | Still unknown — a different, more complex algorithm in `MSE8.0_ECU.dll`, not yet reversed |
 
 A second source — the dealer tool's own routine definitions, bundled as XML
@@ -48,6 +48,10 @@ reset) that weren't discoverable from readings alone.
 | Dash / cluster | `714` | `794` | TPMS data and most service DIDs live here |
 | MMI | `712` | `792` | No response to any DID tested — may not exist on this platform, or uses different addressing |
 | Engine ECU | `7E0` | `7E8` | Quickshifter voltage, gear |
+| ABS | `7E1` | `7E9` | Wheel speeds, valve/pump status, security access unsolved |
+| BCM | `715` | `795` | Lights, horn |
+| T-Box | `717` | `797` | No response to any DID tested on this bike so far |
+| IMU (Bosch MM7.1, guess) | `7D4` | `7DC` | Not in this bike's source data at all — address carried over from other CFMOTO platforms, unconfirmed |
 
 ### Adapter init sequence (confirmed working)
 
@@ -97,6 +101,13 @@ the top 2 result bits are set to 1 rather than 0).
 |---|---|
 | Dash (`714`) | `34 66 2E 8D` |
 | TPMS | `59 3E 88 24` |
+| MCU / MCU2 / MCU3 (not used on this bike's known modules — kept for reference) | `5A 1C 33 68` |
+| T-Box (`717`) | `2E 48 63 B9` |
+
+All four DLLs (`DASH.dll`, `TPMS.dll`, `MCU.dll`×3, `TBOX.dll`) are the exact
+same compiled code — confirmed byte-for-byte identical outside the 4-byte
+constant — just relinked per module. Each was individually verified against
+100–200 random seeds by emulation.
 
 ```python
 def compute_key(seed, const):
@@ -110,14 +121,57 @@ def compute_key(seed, const):
     return bytes([k0, k1, k2, k3])
 ```
 
-This is implemented in `cfmoto.py` and runs automatically before the
-`--reset` write. **Not yet tested on a real bike.** If a dealer tool's
-genuine seed/key exchange can be captured on a real unit, that would confirm
-or refute this against ground truth.
+Implemented in `cfmoto.py`, which performs it automatically before the
+`--reset` write. **Not yet confirmed against a real ECU.** A genuine
+dealer-tool seed/key capture would settle that.
 
-The engine ECU (`MSE8.0_ECU.dll`, which the quickshifter and gear-learning
-routines are gated by) uses a visibly different and more involved routine —
-not a simple XOR/shuffle — and hasn't been reversed yet. Help welcome.
+The engine ECU (`MSE8.0_ECU.dll`, which gates quickshifter and gear-learning)
+uses a visibly different and more involved routine — not this XOR/shuffle —
+and hasn't been reversed yet. Help welcome.
+
+**ABS is different.** The only ABS key-generation DLL in the source data
+(`ABS.dll`) is in the **K-line** folder, not CAN — a larger, different
+algorithm (`_GflSec_CalculateKey`/`_seedToKey`), and it isn't confirmed to
+apply to the CAN-based ABS on this bike. ABS security access is still
+unsolved for CF9002.
+
+**IMU:** this bike's database entry has no IMU module at all — no CAN
+address, no DIDs, no key DLL. Every *other* CFMOTO platform's IMU in the
+source data sits at the same address (`7D4`/`7DC`), which is my best guess
+for this bike's Bosch MM7.1, but it's unconfirmed and could simply not
+exist in this data dump yet. If you can scan that address and get a reply,
+that's new information worth documenting here.
+
+### Identifying which ECUs are on the bus
+
+`cfmoto.py --identify` sweeps the known/guessed addresses above and reads
+battery voltage (`CF00`), a DID defined identically on every CF9002 module
+in the source data — so *any* reply (even a negative one) means something
+answered at that address, and silence means nothing did. **Confirmed on a
+real CF900-2H**, all six addresses answered:
+
+| Module | Reply |
+|---|---|
+| Dash | `7F 22 31` (present, `CF00` just isn't a valid DID there) |
+| ABS | `62 CF 00 03 B1` (present, with data) |
+| BCM | `62 CF 00 03 BB` (present, with data) |
+| Engine ECU | `7F 22 31` (present) |
+| T-Box | `62 CF 00 00 7D` (present, with data) |
+| IMU (guessed address `7D4`/`7DC`) | `7F 22 31` (**present** — this address guess, carried over from other CFMOTO platforms, turned out to be right) |
+
+A negative response (`7F 22 ..`) can only come from an ECU that actually
+received and processed the request, so it counts as confirmed presence, the
+same as a positive one — only silence means nothing is there. This also
+corrected an earlier mistake in this project: T-Box was thought to be silent
+because an early test used the wrong address (`712`, borrowed from the MMI
+guess) — `717` is the right one, and it answers.
+
+The dealer tool itself detects module presence
+with its own sequence (`10 C0` enter a diagnostic session, then `21 83`,
+checking for a `0x60` byte in a fixed position) — identical across every
+ABS/BCM/dash/engine variant in the source data, so it only confirms
+presence, not which specific sub-variant is fitted. `--identify` uses the
+simpler battery-voltage read instead, which is easier to verify from a log.
 
 ## TPMS
 
@@ -164,25 +218,34 @@ poll:
 
 | DID | Name | Format | Result |
 |---|---|---|---|
-| `F200` | Reset command | 1 byte, write `01` | Refused: `7F 2E 33` (security access needed) |
-| `F204` | Service interval, km | 1–2 bytes | Dash refused even the **read**: `7F 22 31` |
-| `F205` | Service count | 1 byte | Read confirmed (`02`) |
-| `F206` | Distance remaining, km | 2 bytes | **Read and write confirmed** |
+| `F200` | Reset command | 1 byte, write `01` | **Write confirmed, with security access.** Can't be read (`7F 22 31`) — write-only |
+| `F204` | Service interval, km | 1–2 bytes | Can't be read (`7F 22 31`); write also refused without security access (`7F 2E 33`) |
+| `F205` | Service count | 1 byte | Read confirmed; **went from `02` to `03` after the `F200` reset**, consistent with the reset actually running |
+| `F206` | Distance remaining, km | 2 bytes | Read confirmed; write needs security access (see note below) |
 
-Read: `22<DID>`. Write: `1003` (enter extended diagnostic session) then
-`2E<DID><data>`.
+Read: `22<DID>`. Write: `1003` (enter extended diagnostic session), then
+security access (below), then `2E<DID><data>`.
 
-Confirmed write sequence for `F206` (sets the mileage value directly — does
-**not** need security access):
+**All of `F200`/`F204`/`F206` writes are security-gated.** An early test in
+this project wrote `F206` once *without* unlocking and it was accepted —
+every later attempt, by this bike or after the `F200` reset ran, was refused
+with `7F 2E 33` until security access was granted first. Treat all of these
+as requiring the unlock; `cfmoto.py` now does it automatically for every
+service write.
+
+Confirmed write sequence for `F206`:
 
 ```
-1003                  → 50 03 ...     (session opened)
-2E F2 06 13 88         → 6E F2 06     (wrote 0x1388 = 5000 km)
-22 F2 06                → 62 F2 06 13 88  (read back matches)
+1003                    → 50 03 ...     (session opened)
+27 01 → 67 01 <seed>     request seed
+27 02 <key>              submit computed key (see "Security access" above)
+→ 67 02                  access granted
+2E F2 06 13 88            → 6E F2 06     (wrote 0x1388 = 5000 km)
+22 F2 06                   → 62 F2 06 13 88  (read back matches)
 ```
 
-`F200` is the actual **reset routine**, confirmed from the dealer tool's own
-procedure to be a single flag byte, not a mileage value:
+`F200` is the actual **reset routine** — a single flag byte, not a mileage
+value — and this exact sequence has been run successfully on a real bike:
 
 ```
 10 03                  enter extended session
@@ -193,9 +256,12 @@ procedure to be a single flag byte, not a mileage value:
 → 6E F2 00              reset confirmed
 ```
 
-Our bike refused the write with `7F 2E 33` (security access needed) before
-the key algorithm was known. `cfmoto.py`'s `--reset` now performs the
-unlock automatically — **this full chain is untested on a real bike.**
+**Confirmed on a real CF900-2H**: `67 02` (access granted) followed by
+`6E F2 00` (write accepted). The service count (`F205`) went from `02` to
+`03` and the remaining distance (`F206`) read back as `5000` km afterwards
+— both consistent with the reset actually having run, not just an empty
+acknowledgement. `cfmoto.py`'s `--reset` performs this whole sequence
+automatically.
 
 ## Quickshifter (engine ECU, 7E0/7E8)
 
@@ -279,16 +345,19 @@ then:
 
 ## Open questions / help wanted
 
-1. **Security access for the engine ECU** (`MSE8.0_ECU.dll`) — this is the
-   remaining blocker for quickshifter calibration and gear self-learning.
-   The dash's algorithm (above) was recovered by reversing the dealer
-   tool's own key-generation DLLs; the engine ECU uses a different,
-   visibly more complex routine in the same family of files that hasn't
-   been worked out yet. A CAN capture of a dealer tool actually unlocking
-   the engine ECU, or further reversing of that DLL, would help.
-2. **Confirm the dash algorithm on real hardware.** It's verified against
-   the dealer tool's own code by emulation, but not yet tried against a
-   real ECU over CAN.
+1. **Security access for the engine ECU** (`MSE8.0_ECU.dll`) and **for ABS**
+   — these are the remaining blockers for quickshifter calibration, gear
+   self-learning, and any ABS writes. The dash/TPMS/T-Box algorithm (above)
+   was recovered by reversing the dealer tool's own key-generation DLLs;
+   the engine ECU uses a different, more complex routine, and the only ABS
+   key DLL found is for the (unrelated) K-line variant. A CAN capture of a
+   dealer tool unlocking either would help, as would further reversing of
+   those DLLs.
+2. **Why did one early `F206` write succeed without security access**, when
+   every later attempt (including after a successful `F200` reset) was
+   refused with `7F 2E 33`? Possibly a one-off quirk of the ECU's state at
+   the time; treating every `F2xx` write as needing the unlock has worked
+   reliably since.
 3. **MMI module (`712`/`792`) silent** on this bike — unclear if it's present
    on CF9002, uses a different address, or needs a wakeup frame first.
 4. **Model-code mapping** — the source data ties definitions to internal
