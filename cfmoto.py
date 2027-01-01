@@ -4,6 +4,7 @@
   cfmoto.py ADDRESS                                        read and back up
   cfmoto.py ADDRESS --scan                                 also test other functions
   cfmoto.py ADDRESS --identify                             which ECUs are present (dash/ABS/BCM/engine/T-Box/IMU)
+  cfmoto.py ADDRESS --unlock-engine-test                   read-only: confirm the engine-ECU unlock, no write
   cfmoto.py ADDRESS --km 5000                              set distance remaining to a chosen value
   cfmoto.py ADDRESS --count 3                              set service count
   cfmoto.py ADDRESS --front 1A2B3C4D --rear 5E6F7A8B       write TPMS IDs
@@ -163,10 +164,11 @@ DASH_KEY_CONST = bytes.fromhex("34662E8D")
 
 # Same GenerateKeyEx algorithm, verified by emulation, one constant per module.
 KEY_CONSTS = {
-    "dash": bytes.fromhex("34662E8D"),
-    "tpms": bytes.fromhex("59 3E 88 24".replace(" ", "")),
-    "mcu":  bytes.fromhex("5A1C3368"),   # MCU/MCU2/MCU3 share this constant
-    "tbox": bytes.fromhex("2E4863B9"),
+    "dash":   bytes.fromhex("34662E8D"),
+    "tpms":   bytes.fromhex("59 3E 88 24".replace(" ", "")),
+    "mcu":    bytes.fromhex("5A1C3368"),   # MCU/MCU2/MCU3 share this constant
+    "tbox":   bytes.fromhex("2E4863B9"),
+    "engine": bytes.fromhex("D3522331"),   # MSE8.0_ECU.dll — same formula, different constant
 }
 
 # (label, request ID, response ID). IMU is a guess, carried over unchanged
@@ -210,8 +212,9 @@ def compute_key(seed, const=DASH_KEY_CONST):
     return bytes([k0, k1, k2, k3])
 
 def unlock(port, const=DASH_KEY_CONST):
-    """SID 27 security access, level 1. Needed for the dash's gated writes
-    (confirmed: F200 service reset). Not the algorithm for the engine ECU."""
+    """SID 27 security access, level 1. const picks which module's constant
+    to use (see KEY_CONSTS) — default is the dash's, confirmed working for
+    F200/F206. The engine ECU uses KEY_CONSTS["engine"], same formula."""
     reply = payload(send(port, "2701"))
     m = re.search("6701([0-9A-F]{8})", reply)
     if not m:
@@ -275,6 +278,8 @@ def main():
     ap.add_argument("--rear", type=hex_id)
     ap.add_argument("--scan", action="store_true", help="read-only test of other functions")
     ap.add_argument("--identify", action="store_true", help="read-only: which ECUs answer on the bus")
+    ap.add_argument("--unlock-engine-test", action="store_true",
+                     help="read-only: confirm security access on the engine ECU (7E0), no write")
     ap.add_argument("--km", type=limited(1, 25000), help="service distance remaining")
     ap.add_argument("--count", type=limited(0, 255), help="service count")
     ap.add_argument("--interval", type=limited(1000, 25000), help="service interval in km (experimental)")
@@ -287,6 +292,8 @@ def main():
         ap.error("run --scan/--identify on their own")
     if a.scan and a.identify:
         ap.error("run --scan and --identify separately")
+    if a.unlock_engine_test and (service or a.scan or a.identify or a.front or a.rear):
+        ap.error("run --unlock-engine-test on its own")
     if bool(a.front) != bool(a.rear):
         ap.error("give both --front and --rear")
 
@@ -304,6 +311,15 @@ def main():
             scan(port)
         if a.identify:
             identify(port)
+        if a.unlock_engine_test:
+            for cmd in ("ATSH7E0", "ATCRA7E8", "STCFCPA7E0,7E8"):
+                send(port, cmd)
+            if "5003" not in payload(send(port, "1003")):
+                print("Extended session refused.")
+            else:
+                ok, reason = unlock(port, KEY_CONSTS["engine"])
+                print("Security access GRANTED on the engine ECU." if ok
+                      else f"Security access refused: {reason}")
         if a.km is not None:
             write_value(port, "Distance remaining, km", "F206", a.km, 2, need_unlock=True)
         if a.count is not None:
