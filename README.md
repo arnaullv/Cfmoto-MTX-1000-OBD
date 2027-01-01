@@ -1,7 +1,8 @@
 # Cfmoto-MTX-1000-OBD
 Findings on CFmoto OBD Interface trying to reset service intervals
 
-Reverse-engineered UDS diagnostic info for CFMOTO motorcycles, and confirmed on a **CFMOTO 1000MT-X
+Reverse-engineered UDS diagnostic info for CFMOTO motorcycles, extracted from a
+dealer-tool database (`ActiaDiag.db`) and confirmed on a **CFMOTO 1000MT-X
 (CF900-2H)** using an OBDLink LX adapter. Nothing here is from CFMOTO; use at
 your own risk, on your own bike.
 
@@ -14,9 +15,10 @@ your own risk, on your own bike.
 | TPMS: write sensor IDs directly (`2E`) | Untested — format known, not yet tried |
 | TPMS: sensor-learn routine (`31`) | Exact procedure known (from dealer-tool source), untested — needs security access |
 | Service: read distance remaining, count | **Confirmed working** |
-| Service: write distance remaining (`F206`) | **Confirmed working, with security access** (see note below) |
-| Service: write count, interval | Untested directly, but same security-gated write path, now applied automatically |
-| Service: reset routine (`F200`) | **Confirmed working on a real bike** — seed/key exchange and the write both succeeded (`67 02`, then `6E F2 00`) |
+| Service: write distance remaining to a chosen value (`F206`, `--km`) | **Confirmed working, with security access** (see note below) |
+| Service: write count (`F205`) directly | **Not supported** — confirmed refused (`7F 2E 31`) even with security access granted; no write path for it anywhere in the dealer tool's own data. Only moves by +1, automatically, as a side effect of `--reset` |
+| Service: write interval (`F204`) | **Not supported** — not even a valid DID to *read* on this dash (`7F 22 31`); no evidence it exists as a settable value on this platform |
+| Service: reset routine, resets distance remaining to a fixed 5000 km (`F200`, `--reset`) | **Confirmed working on a real bike** — seed/key exchange and the write both succeeded (`67 02`, then `6E F2 00`) |
 | Quickshifter: read sensor voltage, gear | **Confirmed working** |
 | Quickshifter: calibration / self-learning | Full dealer-tool procedure known, **blocked** — engine ECU security access not yet solved |
 | Gear self-learning | Full dealer-tool procedure known, **blocked** — same as above |
@@ -219,19 +221,24 @@ poll:
 | DID | Name | Format | Result |
 |---|---|---|---|
 | `F200` | Reset command | 1 byte, write `01` | **Write confirmed, with security access.** Can't be read (`7F 22 31`) — write-only |
-| `F204` | Service interval, km | 1–2 bytes | Can't be read (`7F 22 31`); write also refused without security access (`7F 2E 33`) |
-| `F205` | Service count | 1 byte | Read confirmed; **went from `02` to `03` after the `F200` reset**, consistent with the reset actually running |
+| `F204` | Service interval, km (guessed name) | — | **Not a valid DID on this dash.** Refused on read (`7F 22 31`) regardless of security access, and absent from the dealer tool's own DID list for this ECU entirely |
+| `F205` | Service count ("Maintaince times") | 1 byte | Read confirmed. **Read-only** — the dealer tool's own data defines no write service for it, and real writes are refused (`7F 2E 31`) even with security access granted. It only moves by +1, as a side effect of `F200` |
 | `F206` | Distance remaining, km | 2 bytes | Read confirmed; write needs security access (see note below) |
 
 Read: `22<DID>`. Write: `1003` (enter extended diagnostic session), then
 security access (below), then `2E<DID><data>`.
 
-**All of `F200`/`F204`/`F206` writes are security-gated.** An early test in
-this project wrote `F206` once *without* unlocking and it was accepted —
-every later attempt, by this bike or after the `F200` reset ran, was refused
-with `7F 2E 33` until security access was granted first. Treat all of these
-as requiring the unlock; `cfmoto.py` now does it automatically for every
-service write.
+**`F200` and `F206` writes are security-gated, and confirmed working with
+it.** An early test in this project wrote `F206` once *without* unlocking
+and it was accepted — every later attempt, including after the `F200` reset
+ran, was refused with `7F 2E 33` until security access was granted first.
+`cfmoto.py` now performs the unlock automatically before both.
+
+`F204` and `F205`, once security access is correctly granted, are refused
+with a *different* code — `7F 2E 31` ("request out of range"), not a
+security error. Combined with the dealer tool's own data defining no write
+path for either, that means they're simply not settable this way, not that
+the unlock is wrong. See the table below.
 
 Confirmed write sequence for `F206`:
 
@@ -258,10 +265,12 @@ value — and this exact sequence has been run successfully on a real bike:
 
 **Confirmed on a real CF900-2H**: `67 02` (access granted) followed by
 `6E F2 00` (write accepted). The service count (`F205`) went from `02` to
-`03` and the remaining distance (`F206`) read back as `5000` km afterwards
-— both consistent with the reset actually having run, not just an empty
-acknowledgement. `cfmoto.py`'s `--reset` performs this whole sequence
-automatically.
+`03`, and the remaining distance (`F206`) read back as a fixed **`5000` km
+every time** afterwards — this is `F200`'s built-in default, not a value you
+choose. To set a specific distance instead, write `F206` directly with
+`--km <value>` (see above) — that accepts any number, not just 5000.
+`cfmoto.py`'s `--reset` performs the default-reset sequence automatically;
+use `--km` instead when you want a particular figure.
 
 ## Quickshifter (engine ECU, 7E0/7E8)
 
@@ -364,8 +373,8 @@ then:
    codes like `CF9002`/`FA80`, not retail model names, and no mapping table
    for these specific codes was found in the source data. Confirmations
    from other CFMOTO models/years welcome.
-5. **`F204` read refusal (`31`)** — unclear if this DID genuinely doesn't
-   exist on this platform or needs a different session/precondition.
+5. ~~`F204` read refusal~~ — resolved: confirmed not a valid DID on this
+   platform, in the dealer tool's own data and in repeated real tests.
 
 ## Sources
 
