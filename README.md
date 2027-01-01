@@ -1,5 +1,4 @@
-# Cfmoto-MTX-1000-OBD
-Findings on CFmoto OBD Interface trying to reset service intervals
+# CFMOTO OBD Diagnostics (unofficial, community research)
 
 Reverse-engineered UDS diagnostic info for CFMOTO motorcycles, extracted from a
 dealer-tool database (`ActiaDiag.db`) and confirmed on a **CFMOTO 1000MT-X
@@ -24,7 +23,7 @@ your own risk, on your own bike.
 | Gear self-learning | Full dealer-tool procedure known, **blocked** — same as above |
 | Security access (`SID 27`) for dash-gated functions (service reset, TPMS routine) | **Solved and confirmed on a real bike** — algorithm recovered from the dealer tool's own `DASH.dll`/`TPMS.dll`, verified first by emulating the real code against 200 random seeds, then by a genuine seed/key exchange on the bike itself |
 | Identifying which ECUs are present (dash, ABS, BCM, engine, T-Box, IMU) | **Confirmed on a real bike** — all six addresses answer (some with data, some with a negative response, both of which mean a module is there) |
-| Security access for the engine ECU (quickshifter, gear learning) | Still unknown — a different, more complex algorithm in `MSE8.0_ECU.dll`, not yet reversed |
+| Security access for the engine ECU (quickshifter, gear learning) | **Solved and confirmed on a real bike** — same algorithm as the dash, different constant. `27 01`/`27 02` genuinely granted (`67 02`) on the engine ECU |
 
 A second source — the dealer tool's own routine definitions, bundled as XML
 files rather than extracted from readings — confirmed the exact procedures
@@ -105,11 +104,15 @@ the top 2 result bits are set to 1 rather than 0).
 | TPMS | `59 3E 88 24` |
 | MCU / MCU2 / MCU3 (not used on this bike's known modules — kept for reference) | `5A 1C 33 68` |
 | T-Box (`717`) | `2E 48 63 B9` |
+| Engine ECU (`7E0`) | `D3 52 23 31` |
 
-All four DLLs (`DASH.dll`, `TPMS.dll`, `MCU.dll`×3, `TBOX.dll`) are the exact
-same compiled code — confirmed byte-for-byte identical outside the 4-byte
-constant — just relinked per module. Each was individually verified against
-100–200 random seeds by emulation.
+`DASH.dll`, `TPMS.dll`, `MCU.dll`×3, and `TBOX.dll` are the exact same
+compiled code — confirmed byte-for-byte identical outside the 4-byte
+constant — just relinked per module. `MSE8.0_ECU.dll` (the engine ECU) is a
+separate, differently-compiled binary with extra CRT/debug scaffolding
+around it, but the actual key-generation logic inside turned out to be the
+identical formula once traced through — only the constant differs. Each
+module was individually verified against 100–200 random seeds by emulation.
 
 ```python
 def compute_key(seed, const):
@@ -124,12 +127,26 @@ def compute_key(seed, const):
 ```
 
 Implemented in `cfmoto.py`, which performs it automatically before the
-`--reset` write. **Not yet confirmed against a real ECU.** A genuine
-dealer-tool seed/key capture would settle that.
+`--reset` write. **Confirmed working on a real bike** — see the service
+reset section below.
 
-The engine ECU (`MSE8.0_ECU.dll`, which gates quickshifter and gear-learning)
-uses a visibly different and more involved routine — not this XOR/shuffle —
-and hasn't been reversed yet. Help welcome.
+The engine ECU (`MSE8.0_ECU.dll`, which gates quickshifter and
+gear-learning) is compiled differently, with extra scaffolding around the
+actual logic, but once traced through turned out to be the **same formula**,
+just the constant above. Verified by emulation against 200 random seeds,
+then **confirmed on a real CF900-2H**: `cfmoto.py --unlock-engine-test`
+(read-only — session + `27 01`/`27 02` on `7E0`, no write) produced a
+genuine seed/key exchange that the ECU accepted:
+
+```
+2701 → 67 01 2B 7C A8 42        (seed)
+2702 708ECB8B → 67 02            (our computed key, granted)
+```
+
+Security access itself is now solved end to end for both modules this
+project has needed it for. What's left is actually running the
+quickshifter/gear-learning routines below — untested, and more involved
+(engine running, physical gear shifts) than the read-only unlock check.
 
 **ABS is different.** The only ABS key-generation DLL in the source data
 (`ABS.dll`) is in the **K-line** folder, not CAN — a larger, different
@@ -325,7 +342,7 @@ Same preconditions pattern (battery, side stand `0237`, clutch `0238`),
 then:
 
 ```
-27 01 ...            security access (engine ECU — not yet solved)
+27 01 ...            security access (engine ECU — solved, see above; untested on hardware)
 31 01 FF 02          send gear self-learning flag
 22 02 30             read learning result (01 = success)
 22 02 31             learning deviation angle, factor 0.05, unit degrees
@@ -349,19 +366,22 @@ then:
 
 - `cfmoto.py` — Python script, macOS (direct Bluetooth, no serial port) and
   Windows/Linux (`pyserial`) variants. Supports: read/backup, `--scan`
-  (tests all the above DIDs read-only), `--front`/`--rear` (write TPMS IDs),
-  `--km`/`--count`/`--interval`/`--reset` (service writes).
+  (tests all the above DIDs read-only), `--identify` (which ECUs respond),
+  `--front`/`--rear` (write TPMS IDs), `--km`/`--reset` (service writes —
+  `--count`/`--interval` are refused and explained, not attempted), and
+  `--unlock-engine-test` (read-only check of the engine-ECU security access).
 
 ## Open questions / help wanted
 
-1. **Security access for the engine ECU** (`MSE8.0_ECU.dll`) and **for ABS**
-   — these are the remaining blockers for quickshifter calibration, gear
-   self-learning, and any ABS writes. The dash/TPMS/T-Box algorithm (above)
-   was recovered by reversing the dealer tool's own key-generation DLLs;
-   the engine ECU uses a different, more complex routine, and the only ABS
-   key DLL found is for the (unrelated) K-line variant. A CAN capture of a
-   dealer tool unlocking either would help, as would further reversing of
-   those DLLs.
+1. **Actually run the quickshifter-calibration / gear-self-learning
+   routines.** Security access for the engine ECU is now solved *and*
+   confirmed on real hardware (constant `D3 52 23 31`) — the remaining work
+   is trying the routine control sequences documented above for real, which
+   needs the engine running and the preconditions met, so go carefully.
+   **ABS security access is still unsolved** — the only ABS key DLL found is
+   for the unrelated K-line variant; a CAN capture of a dealer tool
+   unlocking the CAN-based ABS, or further reversing of that DLL, would
+   help.
 2. **Why did one early `F206` write succeed without security access**, when
    every later attempt (including after a successful `F200` reset) was
    refused with `7F 2E 33`? Possibly a one-off quirk of the ECU's state at
